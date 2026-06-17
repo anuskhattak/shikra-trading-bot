@@ -120,6 +120,8 @@ analysis:
 orchestrator:
   max_reconnect_retries: 5
   reconnect_backoff_base_seconds: 1
+  max_consecutive_failures: 3        # pause new entries after N consecutive non-ORDER_PLACED outcomes
+  dry_run: false                     # override with --dry-run CLI flag to suppress live orders
 
 backtest:
   initial_balance: 10000.0

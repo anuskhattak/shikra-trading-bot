@@ -1,18 +1,19 @@
-"""Shikra Trading Bot — live XAUUSD entry point (spec009 T012).
+"""Shikra Trading Bot — live XAUUSD entry point (spec009 T012, spec008 US1).
 
 Usage:
-    python main.py
+    python main.py [--config PATH] [--dry-run]
 
 Credentials are loaded from environment variables (set via .env or system env):
     MT5_ACCOUNT   — broker account number (int)
     MT5_PASSWORD  — broker account password
     MT5_SERVER    — broker server name (e.g. "MetaQuotes-Demo")
 
-Config is loaded from config.yaml in the working directory.
+Config is loaded from config.yaml in the working directory (override with --config).
 Kill switch: write logs/kill_switch.json to halt new entries without stopping the bot.
 """
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from pathlib import Path
@@ -25,24 +26,39 @@ from src.analysis.atr_service import ATRService
 from src.broker.connection import BrokerConnection
 from src.broker.order_manager import OrderManager
 from src.execution.execution_engine import ExecutionEngine
+from src.orchestrator.config_validator import validate_config
 from src.orchestrator.strategy_orchestrator import StrategyOrchestrator
 
 load_dotenv()
 
-_CONFIG_PATH = Path("config.yaml")
 _KILL_SWITCH_PATH = Path("logs/kill_switch.json")
 
 
-def _load_config() -> dict:
-    if not _CONFIG_PATH.exists():
-        logger.critical(f"config.yaml not found at {_CONFIG_PATH.resolve()}")
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Shikra XAUUSD trading bot")
+    parser.add_argument("--config", default="config.yaml", metavar="PATH",
+                        help="Path to config YAML (default: config.yaml)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Suppress live orders; run full pipeline in read-only mode")
+    return parser.parse_args()
+
+
+def _load_config(path: str = "config.yaml") -> dict:
+    config_path = Path(path)
+    if not config_path.exists():
+        logger.critical(f"config.yaml not found at {config_path.resolve()}")
         sys.exit(1)
-    with _CONFIG_PATH.open() as f:
+    with config_path.open() as f:
         return yaml.safe_load(f)
 
 
 def main() -> None:
-    config = _load_config()
+    args = _parse_args()
+    config = _load_config(args.config)
+    validate_config(config)
+
+    # CLI --dry-run takes precedence over config.yaml dry_run key
+    dry_run = args.dry_run or config.get("orchestrator", {}).get("dry_run", False)
 
     account  = int(os.getenv("MT5_ACCOUNT", "0"))
     password = os.getenv("MT5_PASSWORD", "")
@@ -67,6 +83,7 @@ def main() -> None:
     orchestrator  = StrategyOrchestrator(
         broker, order_manager, atr_service, exec_engine, config,
         kill_switch_path=kill_switch_path,
+        dry_run=dry_run,
     )
 
     try:

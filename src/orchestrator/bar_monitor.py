@@ -6,6 +6,7 @@ It fetches 2 bars to detect a new H1 bar close, then pre-fetches 150 bars for al
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -15,6 +16,19 @@ from loguru import logger
 from src.analysis.models import OHLCVBar, Timeframe
 
 SYMBOL = "XAUUSD"
+
+_TF_PRIORITY: dict[Timeframe, int] = {
+    Timeframe.D1: 0,
+    Timeframe.H4: 1,
+    Timeframe.H1: 2,
+}
+
+
+@dataclass(frozen=True)
+class TimeframeEvent:
+    """Signals that a bar has closed on the given timeframe."""
+    timeframe: Timeframe
+    bar_time: datetime
 
 
 class MT5ConnectionError(Exception):
@@ -75,3 +89,50 @@ def poll_for_new_bar(
         bars_dict[tf] = _rates_to_bars(rates)
 
     return True, new_time, bars_dict
+
+
+def poll_all_timeframe_events(
+    last_bar_times: dict[Timeframe, Optional[datetime]],
+    symbol: str = SYMBOL,
+    fetch_count: int = 150,
+) -> tuple[list[TimeframeEvent], dict[Timeframe, list[OHLCVBar]]]:
+    """Detect bar closes across H1, H4, and D1 simultaneously.
+
+    Invariants (contracts/multi_tf_monitor.md):
+      - bars_dict is populated with one shared MT5 fetch regardless of how many TFs fire.
+      - bars_dict is always {} when events is empty — caller must not access bars on no-event.
+      - Events are sorted D1→H4→H1 by _TF_PRIORITY (lowest value = highest dispatch priority).
+      - When last_bar_times[tf] is None the TF always fires a TimeframeEvent (cold-start).
+      - Raises MT5ConnectionError if any probe returns None from MT5.
+
+    Returns:
+        (events, bars_dict): events is [] and bars_dict is {} when no new bars detected.
+    """
+    events: list[TimeframeEvent] = []
+
+    for tf in _TF_PRIORITY:
+        probe = mt5.copy_rates_from_pos(symbol, tf.value, 0, 2)
+        if probe is None:
+            raise MT5ConnectionError(
+                f"MT5 returned None probing {tf.name} — connection lost"
+            )
+        bar_time = datetime.fromtimestamp(int(probe[-1]["time"]), tz=timezone.utc)
+        last = last_bar_times.get(tf)
+        if last is None or bar_time != last:
+            events.append(TimeframeEvent(timeframe=tf, bar_time=bar_time))
+
+    if not events:
+        return events, {}
+
+    # One shared fetch for all TFs — invariant 1
+    bars_dict: dict[Timeframe, list[OHLCVBar]] = {}
+    for tf in Timeframe:
+        rates = mt5.copy_rates_from_pos(symbol, tf.value, 0, fetch_count)
+        if rates is None:
+            raise MT5ConnectionError(
+                f"MT5 returned None fetching {fetch_count} bars for {tf.name}"
+            )
+        bars_dict[tf] = _rates_to_bars(rates)
+
+    events.sort(key=lambda e: _TF_PRIORITY[e.timeframe])
+    return events, bars_dict
