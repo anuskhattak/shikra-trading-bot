@@ -1,12 +1,16 @@
-"""Integration tests for StrategyOrchestrator — spec009 T011.
+"""Integration tests for StrategyOrchestrator — spec009 T011, spec008 US1 (T011).
 
 Uses mocked MT5 + mocked module dependencies throughout (no live terminal required).
-5 tests:
+Original 5 tests (spec009):
   1. _startup() connects broker and calls ATRService.refresh × 4 timeframes
   2. _on_new_bar() with ALLOWED signal calls execute_signal once
   3. _on_new_bar() with BLOCKED signal does NOT call execute_signal
   4. Kill switch active → execute_signal not called, manage_open_positions IS called
   5. MT5ConnectionError in polling → retries up to max_reconnect_retries; exhaustion → SystemExit
+
+New classes (spec008 US1):
+  TestDryRun       — dry_run=True suppresses execute_signal but pipeline still runs
+  TestConfigValidator — validate_config rejects bad config; accepts good config
 """
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ from src.analysis.models import OHLCVBar, Timeframe
 from src.engine.models import Direction, EntrySignal, SignalType
 from src.execution.models import AuditAction, TradeAuditEntry
 from src.filters.models import FilterDecision, FilterResult, TradeGateResult
-from src.orchestrator.bar_monitor import MT5ConnectionError
+from src.orchestrator.bar_monitor import MT5ConnectionError, TimeframeEvent
 from src.orchestrator.models import PipelineContext
 from src.orchestrator.strategy_orchestrator import StrategyOrchestrator
 from src.risk.models import RiskCalculation
@@ -53,7 +57,7 @@ _CONFIG = {
 }
 
 
-def _make_orchestrator(kill_switch_path=None) -> StrategyOrchestrator:
+def _make_orchestrator(kill_switch_path=None, dry_run: bool = False) -> StrategyOrchestrator:
     broker   = MagicMock()
     order_mgr = MagicMock()
     atr_svc  = MagicMock()
@@ -62,6 +66,7 @@ def _make_orchestrator(kill_switch_path=None) -> StrategyOrchestrator:
     return StrategyOrchestrator(
         broker, order_mgr, atr_svc, exec_eng, _CONFIG,
         kill_switch_path=kill_switch_path,
+        dry_run=dry_run,
     )
 
 
@@ -139,6 +144,7 @@ class TestStartup:
 
         mock_account = MagicMock()
         mock_account.equity = 10000.0
+        mock_account.balance = 10000.0
 
         with patch("src.orchestrator.strategy_orchestrator.mt5") as mock_mt5:
             mock_mt5.copy_rates_from_pos.return_value = fake_rates
@@ -248,11 +254,11 @@ class TestReconnectionExhausted:
         def side_effect(*args, **kwargs):
             call_count["n"] += 1
             if call_count["n"] == 1:
-                return False, _TS, {}   # startup poll (no new bar)
+                return [], {}   # first poll — no new bars
             raise MT5ConnectionError("disconnected")
 
         with patch("src.orchestrator.strategy_orchestrator.time.sleep"), \
-             patch("src.orchestrator.strategy_orchestrator.poll_for_new_bar",
+             patch("src.orchestrator.strategy_orchestrator.poll_all_timeframe_events",
                    side_effect=side_effect), \
              patch.object(orch, "_startup"), \
              patch.object(orch, "_shutdown"):
@@ -265,3 +271,144 @@ class TestReconnectionExhausted:
 
         # Broker.connect called max_retries times inside _reconnect
         assert orch._broker.connect.call_count == max_retries
+
+
+# ── spec008 US1: dry-run and config validation ────────────────────────────────
+
+class TestDryRun:
+    def test_dry_run_suppresses_execute_signal_but_runs_pipeline(self):
+        """dry_run=True → execute_signal not called; run_pipeline and manage_open_positions are called."""
+        orch = _make_orchestrator(dry_run=True)
+        allowed_ctx = _allowed_ctx()
+
+        mock_tick = MagicMock()
+        mock_tick.ask, mock_tick.bid, mock_tick.last = 2005.35, 2005.00, 2005.00
+        mock_account = MagicMock()
+        mock_account.equity = 10000.0
+
+        with patch("src.orchestrator.strategy_orchestrator.mt5") as mock_mt5, \
+             patch("src.orchestrator.strategy_orchestrator.run_pipeline",
+                   return_value=allowed_ctx) as mock_pipeline:
+            mock_mt5.symbol_info_tick.return_value = mock_tick
+            mock_mt5.account_info.return_value = mock_account
+
+            orch._on_new_bar(_make_bars_dict(), _TS)
+
+        orch._execution_engine.execute_signal.assert_not_called()
+        mock_pipeline.assert_called_once()
+        orch._execution_engine.manage_open_positions.assert_called_once()
+
+
+class TestConfigValidator:
+    def test_invalid_config_raises_system_exit(self):
+        """validate_config with risk_percent=-1 → SystemExit(1)."""
+        from src.orchestrator.config_validator import validate_config
+        with pytest.raises(SystemExit):
+            validate_config({"risk": {"risk_percent": -1}})
+
+    def test_valid_config_returns_none(self):
+        """validate_config with the shared _CONFIG dict → returns None (all rules pass)."""
+        from src.orchestrator.config_validator import validate_config
+        result = validate_config(_CONFIG)
+        assert result is None
+
+
+# ── spec008 US2: multi-timeframe dispatch order ────────────────────────────────
+
+class TestH4D1Events:
+    """spec008 US2 — multi-TF dispatch order, cold-start, and weekend-gap scenarios."""
+
+    def test_events_dispatched_in_d1_h4_h1_order(self):
+        """Events from poll_all_timeframe_events are dispatched D1→H4→H1 in run()."""
+        orch = _make_orchestrator()
+        dispatch_log: list[str] = []
+
+        d1_ts = datetime(2026, 1, 16, 0, 0, tzinfo=timezone.utc)
+        h4_ts = datetime(2026, 1, 15, 20, 0, tzinfo=timezone.utc)
+        h1_ts = datetime(2026, 1, 15, 21, 0, tzinfo=timezone.utc)
+        bars = _make_bars_dict()
+
+        events = [
+            TimeframeEvent(Timeframe.D1, d1_ts),
+            TimeframeEvent(Timeframe.H4, h4_ts),
+            TimeframeEvent(Timeframe.H1, h1_ts),
+        ]
+
+        poll_calls = {"n": 0}
+
+        def mock_poll(*a, **kw):
+            poll_calls["n"] += 1
+            if poll_calls["n"] == 1:
+                return events, bars
+            raise KeyboardInterrupt
+
+        with patch("src.orchestrator.strategy_orchestrator.poll_all_timeframe_events",
+                   side_effect=mock_poll), \
+             patch.object(orch, "_startup"), \
+             patch.object(orch, "_shutdown"), \
+             patch.object(orch, "_on_d1_bar",
+                          side_effect=lambda t: dispatch_log.append("D1")), \
+             patch.object(orch, "_on_h4_bar",
+                          side_effect=lambda b, t: dispatch_log.append("H4")), \
+             patch.object(orch, "_on_new_bar",
+                          side_effect=lambda b, t: dispatch_log.append("H1")), \
+             patch("src.orchestrator.strategy_orchestrator.time.sleep"):
+            orch.run()
+
+        assert dispatch_log == ["D1", "H4", "H1"]
+
+    def test_cold_start_all_three_tfs_fire(self):
+        """Cold start (all last_bar_times=None): all 3 TFs produce TimeframeEvents."""
+        from src.orchestrator.bar_monitor import poll_all_timeframe_events
+
+        fake_bar = {
+            "time": 1_700_000_000,
+            "open": 2000.0, "high": 2010.0, "low": 1990.0,
+            "close": 2005.0, "tick_volume": 100.0,
+        }
+        last_times = {Timeframe.D1: None, Timeframe.H4: None, Timeframe.H1: None}
+
+        with patch("src.orchestrator.bar_monitor.mt5") as mock_mt5:
+            mock_mt5.copy_rates_from_pos.return_value = [fake_bar, fake_bar]
+            events, bars_dict = poll_all_timeframe_events(last_times)
+
+        assert len(events) == 3
+        assert [e.timeframe for e in events] == [Timeframe.D1, Timeframe.H4, Timeframe.H1]
+        assert len(bars_dict) > 0
+
+    def test_weekend_gap_h4_and_d1_both_fire(self):
+        """Large timestamp gap across weekend: H4 and D1 events both fire on Monday open."""
+        from src.orchestrator.bar_monitor import poll_all_timeframe_events
+
+        friday_h1 = datetime(2026, 1, 16, 23, 0, tzinfo=timezone.utc)
+        friday_h4 = datetime(2026, 1, 16, 20, 0, tzinfo=timezone.utc)
+        friday_d1 = datetime(2026, 1, 16, 0, 0, tzinfo=timezone.utc)
+        monday_h4 = datetime(2026, 1, 19, 0, 0, tzinfo=timezone.utc)
+        monday_d1 = datetime(2026, 1, 19, 0, 0, tzinfo=timezone.utc)
+
+        last_times = {
+            Timeframe.D1: friday_d1,
+            Timeframe.H4: friday_h4,
+            Timeframe.H1: friday_h1,  # H1 did NOT advance — only H4/D1 rolled over
+        }
+
+        ts_map = {
+            Timeframe.D1.value: int(monday_d1.timestamp()),
+            Timeframe.H4.value: int(monday_h4.timestamp()),
+            Timeframe.H1.value: int(friday_h1.timestamp()),  # H1 unchanged
+        }
+
+        def probe_side(symbol, tf_value, pos, count):
+            ts = ts_map.get(tf_value, int(monday_h4.timestamp()))
+            bar = {"time": ts, "open": 2000.0, "high": 2010.0,
+                   "low": 1990.0, "close": 2005.0, "tick_volume": 100.0}
+            return [bar] * count
+
+        with patch("src.orchestrator.bar_monitor.mt5") as mock_mt5:
+            mock_mt5.copy_rates_from_pos.side_effect = probe_side
+            events, bars_dict = poll_all_timeframe_events(last_times)
+
+        tfs = {e.timeframe for e in events}
+        assert Timeframe.H4 in tfs
+        assert Timeframe.D1 in tfs
+        assert Timeframe.H1 not in tfs

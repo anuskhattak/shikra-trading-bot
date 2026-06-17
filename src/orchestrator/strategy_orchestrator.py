@@ -25,7 +25,11 @@ from src.execution.kill_switch import is_kill_switch_active
 from src.execution.models import ExecutionSignal
 from src.filters.models import FilterResult
 from src.filters.news_filter import load_news_calendar
-from src.orchestrator.bar_monitor import MT5ConnectionError, poll_for_new_bar
+from src.orchestrator.bar_monitor import (
+    MT5ConnectionError,
+    TimeframeEvent,
+    poll_all_timeframe_events,
+)
 from src.orchestrator.models import PipelineContext
 from src.orchestrator.pipeline import run_pipeline
 
@@ -45,6 +49,7 @@ class StrategyOrchestrator:
         execution_engine: ExecutionEngine,
         config: dict,
         kill_switch_path: Optional[Path] = None,
+        dry_run: bool = False,
     ) -> None:
         """Wire up all 5 service dependencies and optional kill-switch path."""
         self._broker = broker
@@ -53,11 +58,13 @@ class StrategyOrchestrator:
         self._execution_engine = execution_engine
         self._config = config
         self._kill_switch_path = kill_switch_path
+        self._dry_run = dry_run
 
         self._h4_bias_service = H4BiasService(config)
         self._last_bar_time: Optional[datetime] = None
         self._session_trades: int = 0
         self._session_start: Optional[datetime] = None
+        self._consecutive_failures: int = 0
         self._day_start_equity: float = config.get("backtest", {}).get("initial_balance", 10000.0)
         self._current_equity: float = self._day_start_equity
 
@@ -72,17 +79,22 @@ class StrategyOrchestrator:
         self._startup()
         self._session_start = datetime.now(timezone.utc)
 
+        last_bar_times: dict[Timeframe, Optional[datetime]] = {tf: None for tf in Timeframe}
+
         while True:
             try:
                 time.sleep(POLL_INTERVAL_SECONDS)
-                new_bar, new_time, bars_dict = poll_for_new_bar(
-                    self._last_bar_time,
-                    symbol=SYMBOL,
-                    timeframe_mt5=Timeframe.H1.value,
-                    fetch_count=WARMUP_BARS,
+                events, bars_dict = poll_all_timeframe_events(
+                    last_bar_times, symbol=SYMBOL, fetch_count=WARMUP_BARS
                 )
-                if new_bar:
-                    self._on_new_bar(bars_dict, new_time)
+                for event in events:
+                    if event.timeframe == Timeframe.D1:
+                        self._on_d1_bar(event.bar_time)
+                    elif event.timeframe == Timeframe.H4:
+                        self._on_h4_bar(bars_dict, event.bar_time)
+                    elif event.timeframe == Timeframe.H1:
+                        self._on_new_bar(bars_dict, event.bar_time)
+                    last_bar_times[event.timeframe] = event.bar_time
 
             except KeyboardInterrupt:
                 logger.info("KeyboardInterrupt received — shutting down")
@@ -92,12 +104,18 @@ class StrategyOrchestrator:
                 logger.warning(f"MT5 disconnected: {exc}")
                 self._reconnect()   # raises SystemExit if all retries exhausted
 
+            except Exception as exc:
+                logger.error(
+                    f"Unhandled exception in main loop — continuing loop: {exc}",
+                    exc_info=True,
+                )
+
         self._shutdown()
 
     # ── Internal lifecycle ───────────────────────────────────────────────────
 
     def _startup(self) -> None:
-        """Connect to MT5, warm up ATR cache for all 4 timeframes, log ready."""
+        """Connect to MT5, warm up ATR cache for all 4 timeframes, log startup banner."""
         self._broker.connect()
 
         for tf in Timeframe:
@@ -116,7 +134,19 @@ class StrategyOrchestrator:
             self._day_start_equity = float(account.equity)
             self._current_equity = self._day_start_equity
 
-        logger.info(f"Shikra — ready (equity={self._day_start_equity:.2f})")
+        name    = self._config.get("project", {}).get("name", "Shikra")
+        version = self._config.get("project", {}).get("version", "0.1.0")
+        asset   = self._config.get("project", {}).get("asset", SYMBOL)
+        mode    = "DRY-RUN" if self._dry_run else "LIVE"
+
+        logger.info(f"{'─' * 52}")
+        logger.info(f"  {name} v{version} | {asset} | mode={mode}")
+        if account is not None:
+            logger.info(f"  Account : {account.login} @ {account.server}")
+            logger.info(f"  Balance : {account.balance:.2f} | Equity : {account.equity:.2f}")
+        else:
+            logger.warning("  Account info unavailable — MT5 not connected")
+        logger.info(f"{'─' * 52}")
 
     def _on_new_bar(
         self,
@@ -155,13 +185,28 @@ class StrategyOrchestrator:
             f"filter={ctx.filter_result.final_result.value if ctx.filter_result else 'N/A'}"
         )
 
-        # Order entry — kill switch prevents new entries but never blocks position management
+        # Always manage open positions — dry-run and kill switch must never block this
+        current_price = mt5.symbol_info_tick(SYMBOL).last
+        self._execution_engine.manage_open_positions(current_price)
+
+        # Order entry — suppressed entirely in dry-run mode
+        if self._dry_run:
+            logger.info(f"[{signal_id[:8]}] DRY-RUN — order suppressed")
+            return
+
         kill_active = (
             self._kill_switch_path is not None
             and is_kill_switch_active(self._kill_switch_path)
         )
 
-        if not kill_active and (
+        max_fails = self._config.get("orchestrator", {}).get("max_consecutive_failures", 3)
+
+        if self._consecutive_failures >= max_fails:
+            logger.info(
+                f"[{signal_id[:8]}] new entries paused — "
+                f"{self._consecutive_failures}/{max_fails} consecutive non-ORDER_PLACED outcomes"
+            )
+        elif not kill_active and (
             ctx.filter_result is not None
             and ctx.filter_result.final_result == FilterResult.ALLOWED
             and ctx.risk_calc is not None
@@ -180,12 +225,36 @@ class StrategyOrchestrator:
             )
             if result.action_type.value == "ORDER_PLACED":
                 self._session_trades += 1
+                self._consecutive_failures = 0
+            else:
+                self._consecutive_failures += 1
+                if self._consecutive_failures >= max_fails:
+                    logger.warning(
+                        f"[{signal_id[:8]}] {self._consecutive_failures} consecutive "
+                        f"non-ORDER_PLACED outcomes — pausing new entries"
+                    )
         elif kill_active:
             logger.warning(f"[{signal_id[:8]}] Kill switch active — entry skipped")
 
-        # Always manage open positions regardless of kill switch or signal state
-        current_price = mt5.symbol_info_tick(SYMBOL).last
-        self._execution_engine.manage_open_positions(current_price)
+    def _on_h4_bar(self, bars_dict: dict, bar_time: datetime) -> None:
+        """Refresh H4 bias and ATR cache on every H4 bar close."""
+        h4_bars = bars_dict.get(Timeframe.H4, [])
+        self._h4_bias_service.refresh(h4_bars)
+        self._atr_service.refresh(Timeframe.H4, h4_bars)
+        logger.debug(f"H4 bar close {bar_time.isoformat()} — bias and ATR refreshed")
+
+    def _on_d1_bar(self, bar_time: datetime) -> None:
+        """Reset daily counters and update equity snapshot on D1 bar close."""
+        account = mt5.account_info()
+        if account is not None:
+            self._day_start_equity = float(account.equity)
+            self._current_equity = self._day_start_equity
+        self._session_trades = 0
+        self._consecutive_failures = 0
+        logger.info(
+            f"D1 bar close {bar_time.date()} — equity={self._current_equity:.2f} "
+            f"daily counters reset"
+        )
 
     def _reconnect(self) -> None:
         """Attempt broker reconnection with exponential backoff. Raises SystemExit on exhaustion."""
