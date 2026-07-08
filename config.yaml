@@ -70,6 +70,7 @@ filters:
     extreme_atr_ratio: 5.0
 
 ml:
+  enabled: false                 # set true after training model (spec010)
   confidence_threshold: 0.65
   model_path: backtest/models/
 

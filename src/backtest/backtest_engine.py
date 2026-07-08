@@ -20,6 +20,7 @@ from src.backtest.data_loader import load_ohlcv_csv
 from src.backtest.models import BacktestResult, SimulatedPosition, TradeRecord
 from src.backtest.performance import compute_metrics
 from src.backtest.position_simulator import simulate_bar
+from src.backtest.ml_dataset_builder import build_ml_dataset
 from src.backtest.signal_exporter import export_signals
 from src.filters.models import FilterResult
 from src.orchestrator.models import PipelineContext
@@ -162,10 +163,15 @@ class BacktestEngine:
         trades_path = output_dir / f"trades_{date_str}.csv"
         _write_trades_csv(trades_path, trade_records)
 
+        ml_path = output_dir / f"ml_dataset_{date_str}.csv"
+        ml_rows = build_ml_dataset(signals_path, trades_path, ml_path)
+        logger.info(f"ML dataset: {ml_rows} labeled rows → {ml_path}")
+
         output_paths = {
-            "signals": str(signals_path),
-            "report":  str(report_path),
-            "trades":  str(trades_path),
+            "signals":    str(signals_path),
+            "report":     str(report_path),
+            "trades":     str(trades_path),
+            "ml_dataset": str(ml_path),
         }
 
         return BacktestResult(
