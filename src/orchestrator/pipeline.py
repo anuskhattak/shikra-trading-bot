@@ -15,6 +15,7 @@ from src.engine.models import Bias, Direction
 from src.engine.smc_engine import generate_signal
 from src.filters.models import FilterResult
 from src.filters.trade_gate import evaluate_filters
+from src.ml.signal_filter import SignalFilter, extract_features
 from src.orchestrator.models import PipelineContext
 from src.risk.lot_calculator import calculate_lot_size, calculate_sl_price, calculate_tp_prices
 from src.risk.models import RiskCalculation
@@ -36,17 +37,20 @@ def run_pipeline(
     atr_service: ATRService,
     config: dict,
     h4_bias_service: H4BiasService | None = None,
+    ml_filter: SignalFilter | None = None,
 ) -> PipelineContext:
-    """Run 5 sequential pipeline stages and return the enriched PipelineContext.
+    """Run pipeline stages and return the enriched PipelineContext.
 
-    Stage 0 — H4 bias refresh: classify H4 structure; stores result in ctx.h4_bias_result.
-    Stage 1 — ATR refresh: update cache for all timeframes in ctx.bars.
-    Stage 2 — SMC detection: generate EntrySignal from H1 bars using live H4 bias.
-    Stage 3 — Filter evaluation: session/spread/news/volatility gates.
-    Stage 4 — Risk calculation: SL price, TP prices, lot size (technical only).
+    Stage 0   — H4 bias refresh: classify H4 structure; stores result in ctx.h4_bias_result.
+    Stage 1   — ATR refresh: update cache for all timeframes in ctx.bars.
+    Stage 2   — SMC detection: generate EntrySignal from H1 bars using live H4 bias.
+    Stage 3   — Filter evaluation: session/spread/news/volatility gates.
+    Stage 3.5 — ML gate (optional): XGBoost win-probability filter; skipped when ml_filter=None.
+    Stage 4   — Risk calculation: SL price, TP prices, lot size (technical only).
 
-    Short-circuits on: ATR not ready, NONE signal, or BLOCKED filter.
+    Short-circuits on: ATR not ready, NONE signal, BLOCKED filter, or ML below threshold.
     risk_calc is None whenever stage 4 is not reached.
+    ml_confidence is set by Stage 3.5 when ml_filter is provided; None otherwise.
     """
     risk_cfg = config.get("risk", {})
 
@@ -107,6 +111,21 @@ def run_pipeline(
     if ctx.filter_result.final_result != FilterResult.ALLOWED:
         logger.debug(f"[pipeline:{ctx.signal_id}] signal BLOCKED — skipping risk calc")
         return ctx
+
+    # ── Stage 3.5: ML gate (optional — skipped when ml_filter is None) ─────
+    if ml_filter is not None:
+        try:
+            prob = ml_filter.predict(extract_features(ctx, config))
+            ctx.ml_confidence = prob
+            threshold = config.get("ml", {}).get("confidence_threshold", 0.65)
+            if prob < threshold:
+                logger.debug(
+                    f"[pipeline:{ctx.signal_id}] ML gate blocked — "
+                    f"prob={prob:.3f} < threshold={threshold}"
+                )
+                return ctx
+        except Exception as exc:
+            logger.warning(f"[pipeline:{ctx.signal_id}] ML filter error={exc!r} — skipping")
 
     # ── Stage 4: Risk calculation (technical prices only) ───────────────────
     # State-based checks (drawdown, trade limits, recovery) are enforced by

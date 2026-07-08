@@ -38,6 +38,7 @@ class PipelineContext:
     filter_result:   Optional[TradeGateResult]     = None
     risk_calc:       Optional[RiskCalculation]     = None
     h4_bias_result:  Optional[H4BiasResult]        = None
+    ml_confidence:   Optional[float]               = None  # Stage 3.5 win probability (spec010)
 
 
 @dataclass
