@@ -105,6 +105,11 @@ analysis:
     fractal_n: 2
     bullish_strength_threshold: 0.60
     bearish_strength_threshold: 0.60
+    lstm_enabled: false
+    lstm_mode: augment
+    lstm_lookback_bars: 64
+    lstm_confidence_threshold: 0.55
+    lstm_label_horizon: 4
   atr:
     period: 14
     reference_period: 20
