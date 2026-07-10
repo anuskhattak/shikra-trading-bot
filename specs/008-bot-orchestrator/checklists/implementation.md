@@ -219,7 +219,7 @@ Mark items `[x]` as each task is completed. Each section maps to a phase in `tas
 - [x] CHK127 All 26 tasks in `tasks.md` are marked `[x]` complete
 - [x] CHK128 All CHK items above are marked `[x]`
 - [x] CHK129 `git diff master` confirms spec008 files in diff: `main.py`, `config.yaml`, `src/orchestrator/bar_monitor.py`, `src/orchestrator/strategy_orchestrator.py`, `src/orchestrator/config_validator.py` (new), `tests/unit/test_orchestrator_lifecycle.py` (new), `tests/integration/test_orchestrator_mocked.py`
-- [ ] CHK130 Commit message follows project convention and references spec008
+- [x] CHK130 Commit message follows project convention and references spec008
 
 ---
 

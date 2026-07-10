@@ -17,7 +17,9 @@ from loguru import logger
 
 from src.analysis.atr_service import ATRService
 from src.analysis.h4_bias import H4BiasService
+from src.analysis.h4_bias_ensemble import H4BiasEnsemble
 from src.analysis.models import OHLCVBar, Timeframe
+from src.ml.lstm_h4_bias import LSTMBiasPredictor
 from src.broker.connection import BrokerConnection
 from src.broker.order_manager import OrderManager
 from src.execution.execution_engine import ExecutionEngine
@@ -60,7 +62,7 @@ class StrategyOrchestrator:
         self._kill_switch_path = kill_switch_path
         self._dry_run = dry_run
 
-        self._h4_bias_service = H4BiasService(config)
+        self._h4_bias_service = self._build_bias_service(config)
         self._last_bar_time: Optional[datetime] = None
         self._session_trades: int = 0
         self._session_start: Optional[datetime] = None
@@ -71,6 +73,41 @@ class StrategyOrchestrator:
         # Load news calendar once on startup (may be empty if file absent)
         calendar_path = config.get("filters", {}).get("news", {}).get("calendar_path", "")
         self._news_events = load_news_calendar(calendar_path) if calendar_path else []
+
+    # ── Private helpers ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _build_bias_service(config: dict) -> H4BiasService | LSTMBiasPredictor | H4BiasEnsemble:
+        """Factory: select bias engine based on config (FR-010, spec011 T018/T022).
+
+        lstm_enabled=false → H4BiasService (unchanged baseline).
+        lstm_enabled=true, mode=replace → LSTMBiasPredictor; falls back to H4BiasService if None.
+        lstm_enabled=true, mode=augment → H4BiasEnsemble; falls back to H4BiasService if predictor None.
+        """
+        cfg = config.get("analysis", {}).get("h4_bias", {})
+        if not cfg.get("lstm_enabled", False):
+            return H4BiasService(config)
+
+        mode = cfg.get("lstm_mode", "augment")
+        if mode == "replace":
+            predictor = LSTMBiasPredictor.from_config(config)
+            if predictor is not None:
+                logger.info("StrategyOrchestrator: Stage 0 using LSTMBiasPredictor (mode=replace)")
+                return predictor
+            logger.warning(
+                "StrategyOrchestrator: LSTMBiasPredictor unavailable — falling back to H4BiasService"
+            )
+        elif mode == "augment":
+            predictor = LSTMBiasPredictor.from_config(config)
+            if predictor is not None:
+                ensemble = H4BiasEnsemble(rule_engine=H4BiasService(config), lstm_predictor=predictor)
+                logger.info("StrategyOrchestrator: Stage 0 using H4BiasEnsemble (mode=augment)")
+                return ensemble
+            logger.warning(
+                "StrategyOrchestrator: LSTMBiasPredictor unavailable (augment) — falling back to H4BiasService"
+            )
+
+        return H4BiasService(config)
 
     # ── Public API ──────────────────────────────────────────────────────────
 
