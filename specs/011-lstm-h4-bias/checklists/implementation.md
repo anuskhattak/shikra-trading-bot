@@ -256,12 +256,12 @@ Mark items `[x]` as each task is completed. Each section maps to a phase in `tas
 ## Pre-Merge Checklist
 
 - [x] CHK146 All 29 tasks in `tasks.md` are marked `[x]` complete — T029 marked [x] (smoke test PASS; SC-002 re-verify pending real XAUUSD data)
-- [~] CHK147 All CHK items above are marked `[x]` — CHK135 pending real XAUUSD data for SC-002 accuracy gate; all others complete
+- [~] CHK147 All CHK items above are marked `[x]` — CHK135 OPEN (SC-002 deployment gate; best val_accuracy 0.5172, needs hyperparameter tuning in future spec); all others complete
 - [x] CHK148 `git diff master` includes expected new files: `src/ml/lstm_h4_bias.py`, `src/ml/lstm_h4_trainer.py`, `src/analysis/h4_bias_ensemble.py`
 - [x] CHK149 `git diff master` includes expected modified files: `src/orchestrator/strategy_orchestrator.py`, `config.yaml`, `requirements.txt`
 - [x] CHK150 `git diff master` includes expected new test files: `tests/unit/test_lstm_h4_bias.py`, `tests/unit/test_lstm_h4_trainer.py`, `tests/unit/test_h4_bias_ensemble.py`
 - [x] CHK151 `src/orchestrator/pipeline.py` does **not** appear in `git diff master` (zero pipeline changes — confirmed)
-- [ ] CHK152 Commit message on branch references spec011 and lists key files changed — pending commit
+- [x] CHK152 Commit `e08274b` on branch `011-lstm-h4-bias` references spec011, lists all 33 files changed; branch merged to master by user
 
 ---
 

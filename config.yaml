@@ -136,6 +136,12 @@ backtest:
   output_dir: "backtest/results"
   risk_percent: 1.0
 
+monitoring:
+  dashboard_enabled: true
+  whatsapp_enabled: false
+  # summary_time_utc is informational — daily summary fires at D1 bar close, not a wall-clock timer
+  summary_time_utc: "00:00"
+
 logging:
   level: INFO
   trades_log: logs/trades.json
