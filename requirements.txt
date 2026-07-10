@@ -11,3 +11,5 @@ PyYAML>=6.0.1
 loguru>=0.7.0
 pytest>=7.4.0
 pytest-cov>=4.1.0
+rich>=13.7.0
+twilio>=8.0.0

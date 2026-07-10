@@ -6,7 +6,7 @@
 **Broker Interface:** MetaTrader 5 Python API  
 **Strategy:** Smart Money Concepts (SMC)  
 **Author:** Shikra Team  
-**Last Updated:** 2026-05-10  
+**Last Updated:** 2026-07-10  
 
 ---
 
@@ -157,74 +157,83 @@ M5  →  Entry refinement (optional, Phase 2)
 ```
 forex-trading-bot/
 │
-├── main.py                      # Entry point — starts the bot
-├── config.py                    # All configurable parameters
-├── requirements.txt             # Python dependencies
+├── main.py                          # Entry point — starts the bot
+├── config.yaml                      # All system parameters (YAML)
+├── requirements.txt                 # Python dependencies
+├── fetch_h4_data.py                 # Utility: export XAUUSD H4 bars from live MT5
 │
-├── core/
-│   ├── __init__.py
-│   ├── mt5_connector.py         # MT5 connection & data fetching
-│   ├── data_feed.py             # OHLCV + tick data management
-│   └── scheduler.py             # H1/H4/D1 bar event scheduler
+├── src/
+│   ├── engine/                      # SMC signal detection (spec002)
+│   │   ├── bos_choch.py             # Break of Structure & Change of Character
+│   │   ├── fvg.py                   # Fair Value Gap detection
+│   │   ├── order_blocks.py          # Order Block identification
+│   │   ├── liquidity_sweep.py       # Liquidity Sweep detection
+│   │   └── signal_generator.py     # Combines SMC signals → EntrySignal
+│   │
+│   ├── broker/                      # MT5 API integration (spec001)
+│   │   ├── connection.py            # MT5 connect/disconnect, terminal info
+│   │   ├── data_feed.py             # OHLCV + tick data fetching
+│   │   └── order_manager.py         # Order placement, SL/TP management
+│   │
+│   ├── risk/                        # Risk management (spec003)
+│   │   ├── lot_calculator.py        # ATR-based lot sizing
+│   │   ├── drawdown_guard.py        # Daily drawdown limit enforcement
+│   │   ├── recovery.py              # Recovery mode & basket recovery
+│   │   └── position_manager.py     # SL/TP/trailing/partial close
+│   │
+│   ├── filters/                     # Signal filters (spec004)
+│   │   ├── session_filter.py        # Trading session management
+│   │   ├── news_filter.py           # High-impact news avoidance
+│   │   ├── spread_filter.py         # Max spread enforcement
+│   │   └── volatility_filter.py     # Volatility regime gate
+│   │
+│   ├── execution/                   # Order execution engine (spec005)
+│   │   ├── execution_engine.py      # Entry, SL, TP1, TP2, trailing
+│   │   └── position_tracker.py     # Open position state management
+│   │
+│   ├── analysis/                    # Market analysis layer (spec006, spec007)
+│   │   ├── atr_service.py           # Dynamic ATR calibration engine
+│   │   ├── h4_bias.py               # Rule-based H4 directional bias
+│   │   ├── h4_bias_ensemble.py      # Augment mode: rule-based + LSTM fusion (spec011)
+│   │   ├── volatility.py            # Volatility regime detector
+│   │   └── models.py                # Shared data models (OHLCVBar, Timeframe, H4BiasResult)
+│   │
+│   ├── ml/                          # ML/DL enhancement layer (spec010, spec011)
+│   │   ├── signal_filter.py         # XGBoost signal quality classifier (Phase 2)
+│   │   ├── feature_engineering.py  # Feature extraction for XGBoost
+│   │   ├── lstm_h4_bias.py          # LSTMBiasPredictor — Keras LSTM model (Phase 3)
+│   │   ├── lstm_h4_trainer.py       # Training pipeline + TrainResult contract
+│   │   └── lstm_h4_evaluator.py     # Post-training evaluation metrics
+│   │
+│   ├── backtest/                    # Backtesting engine (spec009)
+│   │   ├── engine.py                # Vectorized backtesting engine
+│   │   ├── metrics.py               # Sharpe, Sortino, max DD, win rate, PF
+│   │   └── visualizer.py            # Equity curve, trade plots
+│   │
+│   └── orchestrator/                # Bot orchestration layer (spec008)
+│       ├── strategy_orchestrator.py # Main loop, bar scheduling, filter chain
+│       └── pipeline.py              # Signal → filter → risk → execution pipeline
 │
-├── smc/
-│   ├── __init__.py
-│   ├── structure.py             # BOS & CHoCH detection
-│   ├── fvg.py                   # Fair Value Gap detection
-│   ├── order_blocks.py          # Order Block identification
-│   ├── liquidity.py             # Liquidity Sweep detection
-│   ├── supply_demand.py         # Supply & Demand zones
-│   └── signal_generator.py     # Combines all SMC signals → EntrySignal
-│
-├── analysis/
-│   ├── __init__.py
-│   ├── h4_bias.py               # H4 directional bias engine
-│   ├── volatility.py            # Volatility regime detector
-│   └── dynamic_adapter.py      # ATR-based auto-calibration
-│
-├── risk/
-│   ├── __init__.py
-│   ├── lot_calculator.py        # Auto lot sizing from risk %
-│   ├── drawdown_guard.py        # Daily drawdown limit enforcement
-│   ├── recovery.py              # Recovery mode & basket recovery
-│   └── position_manager.py     # SL/TP/trailing/partial close
-│
-├── filters/
-│   ├── __init__.py
-│   ├── session_filter.py        # Trading session management
-│   ├── news_filter.py           # High-impact news avoidance
-│   └── spread_filter.py         # Max spread enforcement
-│
-├── ml/                          # Phase 2
-│   ├── __init__.py
-│   ├── feature_engineering.py  # Feature extraction from SMC data
-│   ├── signal_filter.py         # XGBoost signal quality classifier
-│   └── model_trainer.py         # Train & evaluate ML model
-│
-├── dl/                          # Phase 3
-│   ├── __init__.py
-│   ├── lstm_bias.py             # LSTM H4 bias predictor
-│   └── dl_trainer.py            # Train LSTM model
+├── data/
+│   └── historical/
+│       └── XAUUSD_H4.csv            # 1000 real MT5 H4 bars (2025-11-14 to 2026-07-10)
 │
 ├── backtest/
-│   ├── __init__.py
-│   ├── engine.py                # Vectorized backtesting engine
-│   ├── metrics.py               # Sharpe, Sortino, max DD, win rate
-│   └── visualizer.py            # Equity curve, trade plots
+│   ├── data/                        # Historical OHLCV for backtesting
+│   └── models/                      # Trained ML/DL artifacts (gitignored)
+│       ├── lstm_h4_bias.keras        # Trained LSTM model
+│       └── lstm_h4_bias_columns.json # Feature columns manifest
 │
-├── monitoring/
-│   ├── __init__.py
-│   ├── logger.py                # Structured trade logging
-│   ├── dashboard.py             # Real-time console dashboard
-│   └── alerts.py                # Email/Telegram alerts
+├── tests/
+│   ├── unit/                        # Unit tests (≥80% coverage)
+│   └── integration/                 # MT5 connection, order flow tests
 │
-├── docs/
-│   └── SHIKRA_DOCUMENTATION.md # This file
-│
-└── tests/
-    ├── test_smc.py
-    ├── test_risk.py
-    └── test_backtest.py
+├── specs/                           # SDD artifacts (spec001–spec011)
+├── history/
+│   ├── prompts/                     # Prompt History Records (PHR-0001 to PHR-0091)
+│   └── adr/                         # Architecture Decision Records
+└── docs/
+    └── SHIKRA_DOCUMENTATION.md     # This file
 ```
 
 ---
@@ -538,19 +547,21 @@ features = [
 
 **Input Sequence:**
 ```
-Last 60 H4 bars × [open, high, low, close, volume, ATR, BOS_flag, CHoCH_flag]
-Shape: (batch_size, 60, 8)
+Last 64 H4 bars × [open, high, low, close, volume, ATR, returns, volatility, ...]
+Shape: (batch_size, 64, n_features)
+Configurable: lstm_lookback_bars: 64 in config.yaml
 ```
 
 **Output:**
 ```
-Softmax(3) → [P(UP), P(DOWN), P(NEUTRAL)]
+Softmax(3) → [P(BULLISH), P(BEARISH), P(RANGING)]
+Confidence threshold: lstm_confidence_threshold: 0.55 (configurable)
 ```
 
 **Architecture:**
 ```python
 model = Sequential([
-    LSTM(128, return_sequences=True, input_shape=(60, 8)),
+    LSTM(128, return_sequences=True, input_shape=(64, n_features)),
     Dropout(0.2),
     LSTM(64, return_sequences=False),
     Dropout(0.2),
@@ -559,7 +570,21 @@ model = Sequential([
 ])
 ```
 
-**Integration:** LSTM prediction replaces/augments ATR-based H4 bias in signal pipeline.
+**Modes (config.yaml `lstm_mode`):**
+- `replace` — `LSTMBiasPredictor` fully replaces `H4BiasService`; falls back to rule-based if model unavailable
+- `augment` — `H4BiasEnsemble` fuses rule-based bias with LSTM confidence score (default/recommended)
+
+**Integration:** `StrategyOrchestrator._build_bias_service()` factory reads `lstm_enabled` and `lstm_mode` from config at startup — no code change needed to switch modes.
+
+**Training:**
+```bash
+python -m src.ml.lstm_h4_trainer \
+    --csv data/historical/XAUUSD_H4.csv \
+    --out backtest/models \
+    --epochs 50
+```
+
+**Status:** Baseline complete (spec011). Best val_accuracy achieved: 0.5172 (500 bars, 50 epochs). SC-002 gate (≥ 0.55) requires hyperparameter tuning — tracked as future spec.
 
 ---
 
@@ -621,74 +646,75 @@ class EntrySignal:
 
 ## 10. Configuration Reference
 
-### 10.1 config.py — All Parameters
+### 10.1 config.yaml — Key Parameters
 
-```python
+All configuration lives in `config.yaml` (no `config.py`). Secrets (MT5 login/password) go in `.env`.
+
+```yaml
 # ─── MT5 Connection ───────────────────────────────────────
-MT5_LOGIN     = 0           # Your MT5 account number
-MT5_PASSWORD  = ""          # Account password (use .env)
-MT5_SERVER    = ""          # Broker server name
-
-# ─── Symbol ───────────────────────────────────────────────
-SYMBOL        = "XAUUSD"
-TIMEFRAME_H1  = mt5.TIMEFRAME_H1
-TIMEFRAME_H4  = mt5.TIMEFRAME_H4
-TIMEFRAME_D1  = mt5.TIMEFRAME_D1
+mt5:
+  symbol: "XAUUSD"
+  # Credentials loaded from .env: MT5_LOGIN, MT5_PASSWORD, MT5_SERVER
 
 # ─── Risk Management ──────────────────────────────────────
-RISK_PERCENT          = 1.0    # % of balance per trade
-MAX_LOT_SIZE          = 5.0    # Hard cap on lot size
-MAX_DAILY_DRAWDOWN    = 5.0    # % — stops trading if hit
-MAX_TRADES_PER_DAY    = 5
-MAX_TRADES_PER_SESSION = 2
-COOLDOWN_AFTER_SL_HOURS = 2
-MAX_CONSECUTIVE_LOSSES  = 3
+risk:
+  risk_per_trade_pct: 1.0         # % of balance risked per trade
+  max_lot_size: 5.0               # Hard cap
+  max_daily_drawdown_pct: 5.0     # % — halts trading if hit
+  max_trades_per_day: 5
+  max_trades_per_session: 2
+  cooldown_after_sl_hours: 2
+  max_consecutive_losses: 3
+  tp1_rr_ratio: 1.5               # TP1 = SL × 1.5
+  tp2_rr_ratio: 3.0               # TP2 = SL × 3.0
+  tp1_close_pct: 0.5              # Close 50% at TP1
 
-# ─── Dynamic Adaptation ───────────────────────────────────
-SL_ATR_MULTIPLIER       = 1.5   # SL = D1_ATR × this
-SPREAD_ATR_MULTIPLIER   = 0.15  # Max spread = H1_ATR × this
-OB_IMPULSE_MULTIPLIER   = 2.0   # Min impulse for OB
-FVG_MIN_SIZE_MULTIPLIER = 0.5   # Min FVG = H1_ATR × this
-TRAILING_ATR_MULTIPLIER = 1.0   # Trailing distance
+# ─── Dynamic ATR Calibration ──────────────────────────────
+atr:
+  period: 14
+  sl_atr_multiplier: 1.5          # SL = D1_ATR × this
+  spread_atr_multiplier: 0.15     # Max spread = H1_ATR × this
+  ob_impulse_multiplier: 2.0
+  fvg_min_size_multiplier: 0.5
+  trailing_atr_multiplier: 1.0
 
 # ─── SMC Signal ───────────────────────────────────────────
-MIN_SIGNAL_SCORE    = 6.0       # Minimum to enter
-MTF_BOOST_FACTOR    = 1.3       # H4+H1 alignment boost
-SWING_LOOKBACK      = 20        # Bars for swing detection
-FVG_EXPIRY_BARS     = 50        # FVG invalid after N bars
-
-# ─── Sessions ─────────────────────────────────────────────
-ALLOWED_SESSIONS    = ["LONDON", "NEW_YORK", "OVERLAP"]
-SESSION_TIMES_UTC   = {
-    "LONDON":   ("07:00", "16:00"),
-    "NEW_YORK":  ("12:00", "21:00"),
-    "OVERLAP":  ("12:00", "16:00"),
-}
+smc:
+  min_signal_score: 6.0
+  mtf_boost_factor: 1.3
+  bos_lookback_bars: 20
+  fvg_expiry_bars: 50
 
 # ─── Volatility Regimes ───────────────────────────────────
-ATR_PERIOD              = 14
-VOLATILITY_LOW_PCTILE   = 30
-VOLATILITY_HIGH_PCTILE  = 70
-VOLATILITY_EXTREME_PCTILE = 90
-LOT_MULTIPLIER = {
-    "LOW": 1.2, "NORMAL": 1.0, "HIGH": 0.7, "EXTREME": 0.0
-}
+volatility:
+  low_percentile: 30
+  high_percentile: 70
+  extreme_percentile: 90          # No trades above extreme
 
-# ─── TP Ratios ────────────────────────────────────────────
-TP1_RR_RATIO    = 1.5   # TP1 = SL × 1.5
-TP2_RR_RATIO    = 3.0   # TP2 = SL × 3.0
-TP1_CLOSE_PCT   = 0.5   # Close 50% at TP1
+# ─── Sessions ─────────────────────────────────────────────
+filters:
+  sessions:
+    allowed: ["LONDON", "NEW_YORK", "OVERLAP"]
+
+# ─── ML Signal Filter (Phase 2) ───────────────────────────
+ml:
+  enabled: false
+  min_confidence: 0.65            # Skip signal below this
+
+# ─── LSTM H4 Bias Predictor (Phase 3) ────────────────────
+analysis:
+  h4_bias:
+    lstm_enabled: false           # true to activate LSTM
+    lstm_mode: augment            # "augment" | "replace"
+    lstm_lookback_bars: 64        # H4 bars fed to LSTM
+    lstm_confidence_threshold: 0.55
+    lstm_label_horizon: 4         # Bars ahead for labeling
 
 # ─── Recovery ─────────────────────────────────────────────
-RECOVERY_LOT_MULTIPLIER  = 0.5
-RECOVERY_MIN_SCORE       = 8.0
-RECOVERY_PROFIT_TARGET   = 50   # pips
-
-# ─── ML/DL (Phase 2/3) ────────────────────────────────────
-ML_MIN_CONFIDENCE       = 0.65  # Skip signal if below this
-LSTM_SEQUENCE_LENGTH    = 60    # H4 bars for LSTM input
-ML_ENABLED              = False # Toggle (Phase 2)
-DL_ENABLED              = False # Toggle (Phase 3)
+recovery:
+  lot_multiplier: 0.5
+  min_score: 8.0
+  profit_target_pips: 50
 ```
 
 ---
@@ -698,111 +724,121 @@ DL_ENABLED              = False # Toggle (Phase 3)
 ### 11.1 Core Dependencies
 
 ```
-MetaTrader5==5.0.45         # MT5 Python API
-pandas==2.2.0               # Data manipulation
-numpy==1.26.0               # Numerical computation
+MetaTrader5>=5.0.45         # MT5 Python API
+pandas>=2.0.0               # Data manipulation
+numpy>=1.24.0               # Numerical computation
+PyYAML>=6.0.1               # config.yaml parsing
 ```
 
-### 11.2 ML/DL Dependencies (Phase 2/3)
+### 11.2 ML/DL Dependencies (Phase 2 & 3)
 
 ```
-scikit-learn==1.4.0         # ML utilities & metrics
-xgboost==2.0.0              # Signal quality classifier
-tensorflow==2.15.0          # LSTM model (keras)
+scikit-learn>=1.3.0         # ML utilities & metrics
+xgboost>=2.0.0              # Signal quality classifier (Phase 2)
+tensorflow>=2.16            # LSTM model via Keras (Phase 3) — requires Python 3.11+
+joblib>=1.3.0               # Model persistence
 ```
 
 ### 11.3 Visualization & Monitoring
 
 ```
-matplotlib==3.8.0           # Charts & equity curve
-seaborn==0.13.0             # Statistical visualizations
-rich==13.7.0                # Beautiful console dashboard
+matplotlib>=3.8.0           # Charts & equity curve
+seaborn>=0.13.0             # Statistical visualizations
+rich>=13.7.0                # Console dashboard
 ```
 
 ### 11.4 Utilities
 
 ```
-python-dotenv==1.0.0        # Secrets management (.env)
-schedule==1.2.0             # Job scheduling
-loguru==0.7.2               # Structured logging
-pytest==8.0.0               # Testing framework
+python-dotenv>=1.0.0        # Secrets management (.env)
+loguru>=0.7.2               # Structured logging
+pytest>=7.4.0               # Testing framework
+pytest-cov>=4.1.0           # Coverage reporting
 ```
 
-### 11.5 requirements.txt
+### 11.5 requirements.txt (current)
 
 ```
 MetaTrader5>=5.0.45
-pandas>=2.2.0
-numpy>=1.26.0
-scikit-learn>=1.4.0
+pandas>=2.0.0
+numpy>=1.24.0
+ta>=0.11.0
+scikit-learn>=1.3.0
 xgboost>=2.0.0
-tensorflow>=2.15.0
-matplotlib>=3.8.0
-seaborn>=0.13.0
-rich>=13.7.0
+tensorflow>=2.16
+joblib>=1.3.0
 python-dotenv>=1.0.0
-schedule>=1.2.0
+PyYAML>=6.0.1
 loguru>=0.7.2
-pytest>=8.0.0
+rich>=13.7.0
+pytest>=7.4.0
+pytest-cov>=4.1.0
 ```
+
+> **Note:** TensorFlow requires Python 3.11 and a separate venv (`C:\venv311tf`) on Windows due to compatibility constraints with Python 3.13.
 
 ---
 
 ## 12. Build Roadmap
 
-### Phase 1 — Core Bot (Rule-Based)
+### Phase 1 — Core Bot (Rule-Based) ✅ Complete
 
 ```
-[ ] 1.1  MT5 connector & data feed (OHLCV, tick)
-[ ] 1.2  Dynamic ATR calibration engine
-[ ] 1.3  H4 bias detector (ATR-based)
-[ ] 1.4  SMC: BOS & CHoCH detection
-[ ] 1.5  SMC: FVG detection
-[ ] 1.6  SMC: Order Block detection
-[ ] 1.7  SMC: Liquidity Sweep detection
-[ ] 1.8  Signal scoring & EntrySignal generation
-[ ] 1.9  Lot size calculator
-[ ] 1.10 Order execution (entry, SL, TP1, TP2)
-[ ] 1.11 Position manager (trailing, partial close)
-[ ] 1.12 Session & spread filters
-[ ] 1.13 Daily drawdown guard
-[ ] 1.14 Recovery mode
-[ ] 1.15 Console dashboard (rich)
-[ ] 1.16 Trade logger (CSV + loguru)
-[ ] 1.17 Basic backtester
-[ ] 1.18 Unit tests (core SMC functions)
+[x] 1.1  MT5 connector & data feed (OHLCV, tick)          spec001
+[x] 1.2  Dynamic ATR calibration engine                   spec006
+[x] 1.3  H4 bias detector (ATR-based)                     spec007
+[x] 1.4  SMC: BOS & CHoCH detection                       spec002
+[x] 1.5  SMC: FVG detection                               spec002
+[x] 1.6  SMC: Order Block detection                        spec002
+[x] 1.7  SMC: Liquidity Sweep detection                   spec002
+[x] 1.8  Signal scoring & EntrySignal generation          spec002
+[x] 1.9  Lot size calculator                               spec003
+[x] 1.10 Order execution (entry, SL, TP1, TP2)            spec005
+[x] 1.11 Position manager (trailing, partial close)        spec005
+[x] 1.12 Session & spread filters                         spec004
+[x] 1.13 Daily drawdown guard                              spec003
+[x] 1.14 Recovery mode                                     spec003
+[x] 1.15 Bot orchestrator & pipeline                       spec008
+[x] 1.16 Trade logger & structured logging                 spec008
+[x] 1.17 Backtesting engine + metrics                      spec009
+[x] 1.18 Unit tests (≥80% coverage on all modules)
 ```
 
 **Target:** Working, profitable bot on demo account
 
 ---
 
-### Phase 2 — ML Signal Filter
+### Phase 2 — ML Signal Filter ✅ Complete *(spec010)*
 
 ```
-[ ] 2.1  Feature engineering pipeline
-[ ] 2.2  Historical trade data collection (500+ trades)
-[ ] 2.3  XGBoost model training & evaluation
-[ ] 2.4  Integration with signal pipeline
-[ ] 2.5  A/B test: ML vs no-ML performance comparison
-[ ] 2.6  Model persistence & versioning
+[x] 2.1  Feature engineering pipeline
+[x] 2.2  XGBoost signal quality classifier
+[x] 2.3  Integration with signal pipeline (configurable via ml.enabled)
+[x] 2.4  Model persistence & versioning (backtest/models/, gitignored)
+[x] 2.5  Unit tests — ≥80% coverage
 ```
 
 **Target:** Precision >= 0.65, measurable improvement in win rate
 
 ---
 
-### Phase 3 — LSTM H4 Bias Predictor
+### Phase 3 — LSTM H4 Bias Predictor ✅ Baseline Complete *(spec011)*
 
 ```
-[ ] 3.1  H4 sequence dataset preparation
-[ ] 3.2  LSTM architecture implementation (Keras)
-[ ] 3.3  Model training, validation, hyperparameter tuning
-[ ] 3.4  Integration replacing ATR-based H4 bias
-[ ] 3.5  Live performance monitoring vs rule-based bias
+[x] 3.1  H4 sequence dataset — 1000 real XAUUSD MT5 bars (2025-11-14 to 2026-07-10)
+[x] 3.2  LSTMBiasPredictor — Keras Sequential LSTM (64 bars × n_features)
+[x] 3.3  LSTMTrainer — train/val pipeline, artifact persistence
+[x] 3.4  LSTMEvaluator — accuracy, directional bias, calibration metrics
+[x] 3.5  H4BiasEnsemble — augment mode fusing rule-based + LSTM confidence
+[x] 3.6  Orchestrator factory — mode switching via config (replace / augment)
+[x] 3.7  Unit tests — 97% coverage (SC-006 PASS); SC-007 PASS (<300s on 1000 bars)
+[ ] 3.8  SC-002: val_accuracy ≥ 0.55 on real data — OPEN (best: 0.5172)
+         Requires hyperparameter tuning: epochs 150+, early stopping, larger batch
+         Tracked as future spec; SC-002 is a deployment gate, not spec completion gate
+[ ] 3.9  Live performance monitoring vs rule-based bias
 ```
 
-**Target:** H4 bias accuracy >= 60% on live data
+**Target:** H4 bias accuracy >= 55% (SC-002 gate) before enabling `lstm_enabled: true` in production
 
 ---
 

@@ -34,6 +34,9 @@ from src.orchestrator.bar_monitor import (
 )
 from src.orchestrator.models import PipelineContext
 from src.orchestrator.pipeline import run_pipeline
+from src.filters.session_filter import get_current_session
+from src.filters.volatility_filter import classify_regime
+from src.monitoring.models import AlertEvent, AlertEventType, DashboardState, FilterLogEntry, PositionRow
 
 SYMBOL = "XAUUSD"
 POLL_INTERVAL_SECONDS = 10
@@ -52,8 +55,11 @@ class StrategyOrchestrator:
         config: dict,
         kill_switch_path: Optional[Path] = None,
         dry_run: bool = False,
+        dashboard=None,
+        notifier=None,
+        daily_summary=None,
     ) -> None:
-        """Wire up all 5 service dependencies and optional kill-switch path."""
+        """Wire up all service dependencies. Monitoring params default to None (disabled)."""
         self._broker = broker
         self._order_manager = order_manager
         self._atr_service = atr_service
@@ -62,6 +68,11 @@ class StrategyOrchestrator:
         self._kill_switch_path = kill_switch_path
         self._dry_run = dry_run
 
+        # Monitoring services — injected from main.py; None means feature disabled
+        self._dashboard = dashboard
+        self._notifier = notifier
+        self._daily_summary = daily_summary
+
         self._h4_bias_service = self._build_bias_service(config)
         self._last_bar_time: Optional[datetime] = None
         self._session_trades: int = 0
@@ -69,6 +80,13 @@ class StrategyOrchestrator:
         self._consecutive_failures: int = 0
         self._day_start_equity: float = config.get("backtest", {}).get("initial_balance", 10000.0)
         self._current_equity: float = self._day_start_equity
+        # Reset to False each D1 bar — prevents duplicate DRAWDOWN_BREACH alerts within one day
+        self._drawdown_alerted: bool = False
+        # Cached for h4 bar dashboard updates (refreshed every _on_new_bar and _on_h4_bar)
+        self._last_h4_bias: str = "RANGING"
+        self._last_regime_str: str = "NORMAL"
+        # Persists last fired signal across quiet bars — "—" until first signal
+        self._last_signal_str: str = "—"
 
         # Load news calendar once on startup (may be empty if file absent)
         calendar_path = config.get("filters", {}).get("news", {}).get("calendar_path", "")
@@ -153,6 +171,7 @@ class StrategyOrchestrator:
 
     def _startup(self) -> None:
         """Connect to MT5, warm up ATR cache for all 4 timeframes, log startup banner."""
+        Path("logs").mkdir(parents=True, exist_ok=True)
         self._broker.connect()
 
         for tf in Timeframe:
@@ -184,6 +203,8 @@ class StrategyOrchestrator:
         else:
             logger.warning("  Account info unavailable — MT5 not connected")
         logger.info(f"{'─' * 52}")
+        if self._dashboard is not None:
+            self._dashboard.start()
 
     def _on_new_bar(
         self,
@@ -224,7 +245,57 @@ class StrategyOrchestrator:
 
         # Always manage open positions — dry-run and kill switch must never block this
         current_price = mt5.symbol_info_tick(SYMBOL).last
-        self._execution_engine.manage_open_positions(current_price)
+        close_events = self._execution_engine.manage_open_positions(current_price)
+
+        # T015: send SL/TP alerts for close events
+        if self._notifier is not None and close_events:
+            from src.execution.models import AuditAction as _AA
+            for ce in close_events:
+                if ce.action_type == _AA.PARTIAL_CLOSE:
+                    alert_type = AlertEventType.TP1_HIT
+                    dir_str = ce.direction or "XAUUSD"
+                    body = (
+                        f"TP1 HIT - {dir_str} XAUUSD\n"
+                        f"Exit: {ce.exit_price:.2f} (50% closed)\n"
+                        f"{new_bar_time.strftime('%Y-%m-%d %H:%M:%S')} UTC"
+                    )
+                elif ce.action_type == _AA.FULL_CLOSE:
+                    alert_type = AlertEventType.TP2_HIT
+                    dir_str = ce.direction or "XAUUSD"
+                    body = (
+                        f"TP2 HIT - {dir_str} XAUUSD\n"
+                        f"Exit: {ce.exit_price:.2f} (full close)\n"
+                        f"{new_bar_time.strftime('%Y-%m-%d %H:%M:%S')} UTC"
+                    )
+                elif ce.action_type == _AA.POSITION_EXTERNALLY_CLOSED:
+                    alert_type = AlertEventType.SL_HIT
+                    dir_str = ce.direction or "XAUUSD"
+                    body = (
+                        f"SL HIT - {dir_str} XAUUSD\n"
+                        f"Position closed externally (SL hit or manual)\n"
+                        f"{new_bar_time.strftime('%Y-%m-%d %H:%M:%S')} UTC"
+                    )
+                else:
+                    continue
+                self._notifier.send(AlertEvent(
+                    event_type=alert_type,
+                    symbol=SYMBOL,
+                    timestamp=new_bar_time,
+                    message_body=body,
+                ))
+
+        # T010: log filter decision to dashboard (immediately before order-entry block)
+        if self._dashboard is not None and ctx.filter_result is not None:
+            last_dec = ctx.filter_result.decisions[-1] if ctx.filter_result.decisions else None
+            self._dashboard.log_filter(FilterLogEntry(
+                timestamp=datetime.now(timezone.utc),
+                decision="PASS" if ctx.filter_result.final_result.value == "ALLOWED" else "REJECT",
+                reason=last_dec.reason if last_dec else "",
+            ))
+
+        # T009: push full state snapshot to dashboard
+        if self._dashboard is not None:
+            self._dashboard.update(self._build_dashboard_state(ctx, current_price, account))
 
         # Order entry — suppressed entirely in dry-run mode
         if self._dry_run:
@@ -263,6 +334,21 @@ class StrategyOrchestrator:
             if result.action_type.value == "ORDER_PLACED":
                 self._session_trades += 1
                 self._consecutive_failures = 0
+                # T014: notify operator of trade open
+                if self._notifier is not None:
+                    dir_str = result.direction or "?"
+                    body = (
+                        f"TRADE OPENED - {dir_str} XAUUSD\n"
+                        f"Entry: {result.actual_fill_price:.2f} | Lots: {result.lot_size:.2f}\n"
+                        f"SL: {result.sl_price:.2f} | TP1: {result.tp1_price:.2f} | TP2: {result.tp2_price:.2f}\n"
+                        f"{new_bar_time.strftime('%Y-%m-%d %H:%M:%S')} UTC"
+                    )
+                    self._notifier.send(AlertEvent(
+                        event_type=AlertEventType.TRADE_OPENED,
+                        symbol=SYMBOL,
+                        timestamp=new_bar_time,
+                        message_body=body,
+                    ))
             else:
                 self._consecutive_failures += 1
                 if self._consecutive_failures >= max_fails:
@@ -270,15 +356,166 @@ class StrategyOrchestrator:
                         f"[{signal_id[:8]}] {self._consecutive_failures} consecutive "
                         f"non-ORDER_PLACED outcomes — pausing new entries"
                     )
+                # T016: send DRAWDOWN_BREACH alert once per day
+                if (
+                    self._notifier is not None
+                    and not self._drawdown_alerted
+                    and "drawdown" in (result.rejection_reason or "").lower()
+                ):
+                    dd_pct = (
+                        (self._day_start_equity - self._current_equity)
+                        / self._day_start_equity * 100
+                        if self._day_start_equity else 0.0
+                    )
+                    self._notifier.send(AlertEvent(
+                        event_type=AlertEventType.DRAWDOWN_BREACH,
+                        symbol=SYMBOL,
+                        timestamp=new_bar_time,
+                        message_body=(
+                            f"DRAWDOWN LIMIT HIT\n"
+                            f"Daily DD: {dd_pct:.1f}% - trading halted\n"
+                            f"{new_bar_time.strftime('%Y-%m-%d %H:%M:%S')} UTC"
+                        ),
+                    ))
+                    self._drawdown_alerted = True
         elif kill_active:
             logger.warning(f"[{signal_id[:8]}] Kill switch active — entry skipped")
 
     def _on_h4_bar(self, bars_dict: dict, bar_time: datetime) -> None:
         """Refresh H4 bias and ATR cache on every H4 bar close."""
         h4_bars = bars_dict.get(Timeframe.H4, [])
-        self._h4_bias_service.refresh(h4_bars)
+        bias_result = self._h4_bias_service.refresh(h4_bars)
+        self._last_h4_bias = bias_result.bias.value
         self._atr_service.refresh(Timeframe.H4, h4_bars)
-        logger.debug(f"H4 bar close {bar_time.isoformat()} — bias and ATR refreshed")
+        logger.debug(f"H4 bar close {bar_time.isoformat()} — bias={self._last_h4_bias} ATR refreshed")
+
+        if self._dashboard is not None:
+            account = mt5.account_info()
+            if account is not None:
+                self._current_equity = float(account.equity)
+            tick = mt5.symbol_info_tick(SYMBOL)
+            current_price = tick.last if tick is not None else 0.0
+            state = self._build_h4_dashboard_state(bar_time, current_price, account)
+            self._dashboard.update(state)
+
+    def _positions_to_rows(self, current_price: float) -> list[PositionRow]:
+        """Convert execution engine's open positions to PositionRow list for the dashboard."""
+        rows: list[PositionRow] = []
+        for pos in self._execution_engine.open_positions.values():
+            dir_str = "BUY" if pos.direction.value == "LONG" else "SELL"
+            pnl = (
+                (current_price - pos.entry_price) * pos.lot_size * 100
+                if pos.direction.value == "LONG"
+                else (pos.entry_price - current_price) * pos.lot_size * 100
+            )
+            rows.append(PositionRow(
+                ticket=pos.ticket_id,
+                direction=dir_str,
+                lot_size=pos.lot_size,
+                entry_price=pos.entry_price,
+                current_price=current_price,
+                pnl_usd=round(pnl, 2),
+                open_since=pos.opened_at,
+            ))
+        return rows
+
+    def _build_dashboard_state(
+        self,
+        ctx: PipelineContext,
+        current_price: float,
+        account: object,
+    ) -> DashboardState:
+        """Build a full DashboardState from pipeline context and live account data."""
+        # Session
+        try:
+            session_label = get_current_session(ctx.now_utc, self._config)
+            session_str = session_label.value.replace("_NY_OVERLAP", "_OVERLAP")
+        except Exception:
+            session_str = "UNKNOWN"
+
+        # Volatility regime from H1 ATR readings in ctx
+        try:
+            h1_atr = ctx.atr_readings.get(Timeframe.H1)
+            if h1_atr and h1_atr.current_atr and h1_atr.reference_atr:
+                regime_str = classify_regime(
+                    h1_atr.current_atr, h1_atr.reference_atr, self._config
+                ).regime.value
+            else:
+                regime_str = self._last_regime_str
+        except Exception:
+            regime_str = self._last_regime_str
+        self._last_regime_str = regime_str
+
+        # H4 bias — map NEUTRAL→RANGING (NEUTRAL not in data-model expected set)
+        if ctx.entry_signal is not None and ctx.entry_signal.direction.value != "NONE":
+            raw_bias = ctx.entry_signal.h4_bias.value
+            self._last_h4_bias = raw_bias if raw_bias != "NEUTRAL" else "RANGING"
+        h4_bias_str = self._last_h4_bias
+
+        # Last signal — persist across quiet bars; only update when a signal fires
+        if ctx.entry_signal is not None and ctx.entry_signal.direction.value != "NONE":
+            sig = ctx.entry_signal
+            label = "BOS" if "BOS" in sig.signal_type.value else "CHoCH"
+            dir_label = "BUY" if sig.direction.value == "LONG" else "SELL"
+            self._last_signal_str = f"{label} {dir_label} @ {sig.entry_zone_top:.2f}"
+
+        positions = self._positions_to_rows(current_price)
+
+        # Account fields — fall back to stored equity if account is None
+        balance = float(account.balance) if account is not None else self._day_start_equity  # type: ignore[union-attr]
+        equity = self._current_equity
+        daily_pnl = equity - self._day_start_equity
+        daily_pnl_pct = (daily_pnl / self._day_start_equity * 100) if self._day_start_equity else 0.0
+
+        return DashboardState(
+            status="RUNNING",
+            started_at=self._session_start or datetime.now(timezone.utc),
+            balance_usd=balance,
+            equity_usd=equity,
+            daily_pnl_usd=round(daily_pnl, 2),
+            daily_pnl_pct=round(daily_pnl_pct, 2),
+            current_session=session_str,
+            volatility_regime=regime_str,
+            h4_bias=h4_bias_str,
+            open_positions=positions,
+            last_signal=self._last_signal_str,
+            filter_log=[],    # managed internally by DashboardPanel.log_filter()
+            last_updated=datetime.now(timezone.utc),
+        )
+
+    def _build_h4_dashboard_state(
+        self,
+        bar_time: datetime,
+        current_price: float,
+        account: object,
+    ) -> DashboardState:
+        """Lightweight DashboardState for H4 bar updates — uses cached regime/session."""
+        try:
+            session_label = get_current_session(bar_time, self._config)
+            session_str = session_label.value.replace("_NY_OVERLAP", "_OVERLAP")
+        except Exception:
+            session_str = "UNKNOWN"
+
+        balance = float(account.balance) if account is not None else self._day_start_equity  # type: ignore[union-attr]
+        equity = self._current_equity
+        daily_pnl = equity - self._day_start_equity
+        daily_pnl_pct = (daily_pnl / self._day_start_equity * 100) if self._day_start_equity else 0.0
+
+        return DashboardState(
+            status="RUNNING",
+            started_at=self._session_start or datetime.now(timezone.utc),
+            balance_usd=balance,
+            equity_usd=equity,
+            daily_pnl_usd=round(daily_pnl, 2),
+            daily_pnl_pct=round(daily_pnl_pct, 2),
+            current_session=session_str,
+            volatility_regime=self._last_regime_str,
+            h4_bias=self._last_h4_bias,
+            open_positions=self._positions_to_rows(current_price),
+            last_signal=self._last_signal_str,
+            filter_log=[],
+            last_updated=datetime.now(timezone.utc),
+        )
 
     def _on_d1_bar(self, bar_time: datetime) -> None:
         """Reset daily counters and update equity snapshot on D1 bar close."""
@@ -288,10 +525,13 @@ class StrategyOrchestrator:
             self._current_equity = self._day_start_equity
         self._session_trades = 0
         self._consecutive_failures = 0
+        self._drawdown_alerted = False  # reset so breach can alert again tomorrow
         logger.info(
             f"D1 bar close {bar_time.date()} — equity={self._current_equity:.2f} "
             f"daily counters reset"
         )
+        if self._daily_summary is not None:
+            self._daily_summary.on_day_close(bar_time.date().isoformat())
 
     def _reconnect(self) -> None:
         """Attempt broker reconnection with exponential backoff. Raises SystemExit on exhaustion."""
@@ -311,10 +551,25 @@ class StrategyOrchestrator:
                 logger.error(f"Reconnect attempt {attempt + 1} failed: {exc}")
 
         logger.critical("Max reconnect retries exhausted — halting bot")
+        # T017: alert operator before exit; flush in-flight messages
+        if self._notifier is not None:
+            self._notifier.send(AlertEvent(
+                event_type=AlertEventType.MT5_DISCONNECTED,
+                symbol=SYMBOL,
+                timestamp=datetime.now(timezone.utc),
+                message_body=(
+                    "MT5 DISCONNECTED\n"
+                    "All retries exhausted - manual intervention required\n"
+                    f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC"
+                ),
+            ))
+            self._notifier.shutdown()
         raise SystemExit(1)
 
     def _shutdown(self) -> None:
         """Disconnect from MT5 and log session summary."""
+        if self._dashboard is not None:
+            self._dashboard.stop()
         self._broker.disconnect()
         duration = (
             (datetime.now(timezone.utc) - self._session_start).total_seconds() / 60
@@ -324,3 +579,5 @@ class StrategyOrchestrator:
             f"Session ended — trades={self._session_trades} "
             f"duration={duration:.1f}min"
         )
+        if self._notifier is not None:
+            self._notifier.shutdown()

@@ -29,6 +29,14 @@ from src.execution.execution_engine import ExecutionEngine
 from src.orchestrator.config_validator import validate_config
 from src.orchestrator.strategy_orchestrator import StrategyOrchestrator
 
+try:
+    from src.monitoring.dashboard import DashboardPanel
+    from src.monitoring.whatsapp_notifier import WhatsAppNotifier
+    from src.monitoring.daily_summary import DailySummaryService
+    _MONITORING_AVAILABLE = True
+except ImportError:
+    _MONITORING_AVAILABLE = False
+
 load_dotenv()
 
 _KILL_SWITCH_PATH = Path("logs/kill_switch.json")
@@ -80,10 +88,22 @@ def main() -> None:
     order_manager = OrderManager(magic_number=magic)
     atr_service   = ATRService(config)
     exec_engine   = ExecutionEngine(order_manager, config, kill_switch_path=kill_switch_path)
+
+    if _MONITORING_AVAILABLE:
+        notifier      = WhatsAppNotifier(config)
+        dashboard     = DashboardPanel(config)
+        daily_summary = DailySummaryService(config, notifier)
+    else:
+        dashboard = notifier = daily_summary = None
+        logger.warning("Monitoring modules not yet installed — running without dashboard/alerts")
+
     orchestrator  = StrategyOrchestrator(
         broker, order_manager, atr_service, exec_engine, config,
         kill_switch_path=kill_switch_path,
         dry_run=dry_run,
+        dashboard=dashboard,
+        notifier=notifier,
+        daily_summary=daily_summary,
     )
 
     try:
